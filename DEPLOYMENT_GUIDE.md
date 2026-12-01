@@ -1,11 +1,9 @@
-# Deployment Guide - AWS Bedrock Document Analysis Platform
+# Deployment Guide - OpenAI Document Analysis Platform
 
 ## Prerequisites
 
-1. **AWS Account with Bedrock Access**
-   - Create an AWS IAM user with Bedrock permissions
-   - Enable access to Claude 3.5 Sonnet model in your AWS region
-   - Note your AWS Access Key ID and Secret Access Key
+1. **OpenAI API Project**
+   - Create a project API key with permission to use the Responses API.
 
 2. **Vercel Account**
    - Sign up at [vercel.com](https://vercel.com)
@@ -19,10 +17,11 @@ You need to configure the following environment variables in Vercel:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `AWS_ACCESS_KEY_ID` | AWS IAM access key with Bedrock permissions | `AKIAIOSFODNN7EXAMPLE` |
-| `AWS_SECRET_ACCESS_KEY` | AWS IAM secret key | `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` |
-| `AWS_REGION` | AWS region where Bedrock is enabled | `us-east-1` |
-| `APP_ACCESS_TOKEN` | Secure token for application access | `your-secure-random-token-123` |
+| `OPENAI_API_KEY` | OpenAI project API secret key | `sk-...` |
+| `AUTH_USERNAME` | Username for signing into the app | `your-username` |
+| `AUTH_PASSWORD` | Password for signing into the app | `your-password` |
+
+Set `OPENAI_MODEL` to choose a different model. It defaults to `gpt-6-luna`.
 
 ### Setting Environment Variables in Vercel
 
@@ -34,25 +33,21 @@ You need to configure the following environment variables in Vercel:
 
 #### Option 2: Via Vercel CLI
 ```bash
-vercel env add AWS_ACCESS_KEY_ID
-vercel env add AWS_SECRET_ACCESS_KEY
-vercel env add AWS_REGION
-vercel env add APP_ACCESS_TOKEN
+vercel env add OPENAI_API_KEY
+vercel env add AUTH_USERNAME
+vercel env add AUTH_PASSWORD
 ```
 
 ## Local Development
 
 1. **Install Dependencies**
    ```bash
-   npm install
+   npm ci
    ```
 
-2. **Create Local Environment File**
-   ```bash
-   cp .env.example .env
-   ```
-   
-   Edit `.env` and fill in your credentials.
+2. **Configure `.env` in the project directory**
+
+   Set `OPENAI_API_KEY` to your OpenAI project API secret key. Set `AUTH_USERNAME` and `AUTH_PASSWORD` to the credentials you want to use to sign into this app. In `.env`, escape any literal `$` in the password as `\$`.
 
 3. **Run Development Server**
    ```bash
@@ -60,9 +55,8 @@ vercel env add APP_ACCESS_TOKEN
    ```
 
 4. **Access Application**
-   - Open http://localhost:3000
-   - Enter your `APP_ACCESS_TOKEN` to log in
-   - You'll be redirected to `/dashboard`
+   - Open [http://localhost:3000/utils](http://localhost:3000/utils).
+   - Sign in with `AUTH_USERNAME` and `AUTH_PASSWORD`.
 
 ## Deployment to Vercel
 
@@ -98,29 +92,9 @@ vercel env add APP_ACCESS_TOKEN
 3. **Set Environment Variables**
    Follow the prompts or use `vercel env add` commands
 
-## AWS IAM Policy
-
-Create an IAM user with the following policy for minimal Bedrock access:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "bedrock:InvokeModel",
-        "bedrock:InvokeModelWithResponseStream"
-      ],
-      "Resource": "arn:aws:bedrock:*::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0"
-    }
-  ]
-}
-```
-
 ## Security Best Practices
 
-1. **Generate Strong Access Token**
+1. **Generate a Strong App Password**
    ```bash
    # Linux/Mac
    openssl rand -base64 32
@@ -128,46 +102,17 @@ Create an IAM user with the following policy for minimal Bedrock access:
    # Or use a password manager to generate a random string
    ```
 
-2. **Rotate Credentials Regularly**
-   - Update AWS keys every 90 days
-   - Change APP_ACCESS_TOKEN periodically
-
-3. **Monitor AWS Usage**
-   - Set up CloudWatch alarms for Bedrock API calls
-   - Enable AWS CloudTrail for audit logging
-
-4. **Use Environment-Specific Tokens**
-   - Different tokens for development/staging/production
+2. **Use Environment-Specific Credentials**
+   - Use separate credentials for development, staging, and production.
    - Never commit `.env` files to version control
 
 ## Troubleshooting
 
-### "Access Denied" Error
-- Verify IAM user has correct Bedrock permissions
-- Check that Claude 3.5 Sonnet is enabled in your AWS region
-- Confirm environment variables are set correctly in Vercel
+### OpenAI Rejects the Request
 
-### Streaming Not Working
-- Ensure Edge Runtime is enabled (it's configured in the API route)
-- Check browser console for errors
-- Verify Vercel function logs for streaming errors
+- Check `OPENAI_API_KEY` and confirm the project permits the selected model.
+- Check the OpenAI API project quota if chat reports a usage limit.
 
-### 404 on Login
-- Confirm `middleware.ts` is properly configured
-- Check that `APP_ACCESS_TOKEN` matches between client and server
-- Clear browser cookies and try again
+### Login Fails
 
-## Cost Considerations
-
-- **AWS Bedrock**: Charged per input/output tokens
-- **Claude 3.5 Sonnet pricing**: ~$3 per 1M input tokens, ~$15 per 1M output tokens
-- **Vercel**: Free tier includes 100GB bandwidth, 100GB-hours serverless function execution
-- Monitor usage via AWS Cost Explorer and Vercel Analytics
-
-## Support
-
-For issues:
-1. Check Vercel function logs: `vercel logs --follow`
-2. Review AWS CloudWatch logs for Bedrock API calls
-3. Verify environment variables are correct
-4. Test locally first before deploying to production
+- Check `AUTH_USERNAME` and `AUTH_PASSWORD` and restart the local server after editing `.env`.

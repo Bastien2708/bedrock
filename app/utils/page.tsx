@@ -192,44 +192,51 @@ export default function DashboardPage() {
       });
 
       if (!response.ok) {
-        throw new Error('Failed to get response');
+        const error = await response.json().catch(() => null);
+        throw new Error(typeof error?.details === 'string' ? error.details : 'Failed to get response from the model.');
       }
 
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-      let assistantMessage = '';
+      if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+        throw new Error('Failed to get response from the model.');
+      }
 
-      if (reader) {
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let assistantMessage = '';
+      let pending = '';
+
+      try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) throw new Error('The model response ended before completion.');
 
-          const chunk = decoder.decode(value);
-          const lines = chunk.split('\n');
+          pending += value;
+          const lines = pending.split('\n');
+          pending = lines.pop() ?? '';
 
           for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const data = line.slice(6);
-              if (data === '[DONE]') break;
+            if (!line.startsWith('data: ')) continue;
+            const data = line.slice(6);
+            if (data === '[DONE]') {
+              if (!assistantMessage) throw new Error('The model returned an empty response.');
+              return;
+            }
 
-              try {
-                const parsed = JSON.parse(data);
-                if (parsed.text) {
-                  assistantMessage += parsed.text;
-                  setMessages([...updatedMessages, { role: 'assistant', content: assistantMessage }]);
-                }
-              } catch (e) {
-                // Ignore parse errors
-              }
+            const { text, error } = JSON.parse(data);
+            if (typeof error === 'string') throw new Error(error);
+            if (typeof text === 'string' && text) {
+              assistantMessage += text;
+              setMessages([...updatedMessages, { role: 'assistant', content: assistantMessage }]);
             }
           }
         }
+      } finally {
+        reader.releaseLock();
       }
     } catch (error) {
-      console.error('Error:', error);
+      const message = error instanceof Error ? error.message : 'Failed to get response from the model.';
       setMessages([
         ...updatedMessages,
-        { role: 'assistant', content: 'Error: Failed to get response from the model.' },
+        { role: 'assistant', content: `Error: ${message}` },
       ]);
     } finally {
       setIsLoading(false);

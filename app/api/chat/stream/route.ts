@@ -1,122 +1,112 @@
-import { BedrockRuntimeClient, InvokeModelWithResponseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
-import { NextRequest } from 'next/server';
+import OpenAI from 'openai';
 
-// Configure AWS Bedrock client
-const bedrockClient = new BedrockRuntimeClient({
-  region: process.env.AWS_REGION || 'us-east-1',
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
-  },
-});
+const defaultInstructions = 'You are a helpful AI assistant specialized in document analysis and code review.';
+const quotaErrorMessage = 'The OpenAI API project has no available credits. Check billing for its organization.';
+const streamErrorMessage = 'The OpenAI response stream ended before completion.';
 
-export const runtime = 'edge'; // Use edge runtime for streaming
+function isQuotaError(code?: string | null, type?: string | null) {
+  return code === 'credit_balance_exhausted' || code === 'insufficient_quota' || type === 'insufficient_quota';
+}
 
-export async function POST(request: NextRequest) {
+function isChatMessage(value: unknown): value is { role: 'user' | 'assistant'; content: string } {
+  return typeof value === 'object' && value !== null &&
+    'role' in value && (value.role === 'user' || value.role === 'assistant') &&
+    'content' in value && typeof value.content === 'string';
+}
+
+export async function POST(request: Request) {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    return Response.json({ details: 'Set OPENAI_API_KEY in the server environment and restart the app.' }, { status: 500 });
+  }
+
+  const payload: unknown = await request.json().catch(() => null);
+  if (typeof payload !== 'object' || payload === null) {
+    return Response.json({ details: 'Invalid request body.' }, { status: 400 });
+  }
+
+  const { messages, systemPrompt } = payload as { messages?: unknown; systemPrompt?: unknown };
+  if (!Array.isArray(messages) || messages.length === 0 || !messages.every(isChatMessage)) {
+    return Response.json({ details: 'Invalid messages format.' }, { status: 400 });
+  }
+
   try {
-    // Check AWS credentials
-    if (!process.env.AWS_ACCESS_KEY_ID || !process.env.AWS_SECRET_ACCESS_KEY) {
-      console.error('AWS credentials not configured');
-      return new Response(
-        JSON.stringify({
-          error: 'Server configuration error',
-          details: 'AWS credentials not configured. Please set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables.'
-        }),
-        {
-          status: 500,
-          headers: { 'Content-Type': 'application/json' },
-        }
-      );
-    }
+    const openai = new OpenAI({ apiKey });
+    const response = await openai.responses.create({
+      model: process.env.OPENAI_MODEL?.trim() || 'gpt-6-luna',
+      instructions: typeof systemPrompt === 'string' && systemPrompt.trim() ? systemPrompt : defaultInstructions,
+      input: messages.map(({ role, content }) => ({ role, content })),
+      max_output_tokens: 8192,
+      store: false,
+      stream: true,
+    }, { signal: request.signal });
 
-    const { messages, systemPrompt } = await request.json();
-
-    if (!messages || !Array.isArray(messages)) {
-      return new Response(JSON.stringify({ error: 'Invalid messages format' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    // Prepare the request payload for Claude
-    const payload = {
-      anthropic_version: 'bedrock-2023-05-31',
-      max_tokens: 4096,
-      system: systemPrompt || 'You are a helpful AI assistant specialized in document analysis and code review.',
-      messages: messages.map((msg: any) => ({
-        role: msg.role,
-        content: msg.content,
-      })),
-      temperature: 0.7,
-      // Note: Claude 4.x models don't support both temperature and top_p
-    };
-
-    // Invoke the model with streaming - Claude Opus 4.6
-    const command = new InvokeModelWithResponseStreamCommand({
-      modelId: 'us.anthropic.claude-opus-4-6-v1',
-      contentType: 'application/json',
-      accept: 'application/json',
-      body: JSON.stringify(payload),
-    });
-
-    const response = await bedrockClient.send(command);
-
-    // Create a ReadableStream to handle the response
-    const stream = new ReadableStream({
+    const encoder = new TextEncoder();
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
+        let failure: string | null = streamErrorMessage;
         try {
-          if (!response.body) {
-            controller.close();
-            return;
-          }
-
-          for await (const event of response.body) {
-            if (event.chunk?.bytes) {
-              // Decode the chunk
-              const chunkText = new TextDecoder().decode(event.chunk.bytes);
-              const chunkJson = JSON.parse(chunkText);
-
-              // Handle different event types
-              if (chunkJson.type === 'content_block_delta') {
-                const text = chunkJson.delta?.text || '';
-                if (text) {
-                  // Send the text chunk to the client
-                  controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ text })}\n\n`));
-                }
-              } else if (chunkJson.type === 'message_stop') {
-                // End of stream
-                controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
-              }
+          for await (const event of response) {
+            if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: event.delta })}\n\n`));
             }
+
+            if (event.type === 'response.completed' || (event.type === 'response.incomplete' &&
+              event.response.incomplete_details?.reason === 'max_output_tokens')) {
+              failure = null;
+              break;
+            }
+
+            if (event.type === 'response.failed' || event.type === 'error') {
+              const code = event.type === 'error' ? event.code : event.response.error?.code;
+              if (isQuotaError(code)) failure = quotaErrorMessage;
+              break;
+            }
+
+            if (event.type === 'response.incomplete') break;
           }
         } catch (error) {
-          console.error('Stream error:', error);
-          controller.error(error);
-        } finally {
-          controller.close();
+          if (error instanceof OpenAI.APIError && isQuotaError(error.code, error.type)) {
+            failure = quotaErrorMessage;
+          }
         }
+
+        if (canceled) return;
+        const terminal = failure === null ? '[DONE]' : JSON.stringify({ error: failure });
+        controller.enqueue(encoder.encode(`data: ${terminal}\n\n`));
+        controller.close();
+      },
+      cancel() {
+        canceled = true;
+        response.controller.abort();
       },
     });
 
-    // Return the stream with SSE headers
     return new Response(stream, {
       headers: {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
       },
     });
   } catch (error) {
-    console.error('API Error:', error);
-    return new Response(
-      JSON.stringify({
-        error: 'Failed to process request',
-        details: error instanceof Error ? error.message : 'Unknown error'
-      }),
-      {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' },
-      }
-    );
+    const apiError = error instanceof OpenAI.APIError ? error : undefined;
+    console.error('OpenAI chat request failed', { status: apiError?.status, requestId: apiError?.requestID });
+
+    if (isQuotaError(apiError?.code, apiError?.type)) {
+      return Response.json({ details: quotaErrorMessage }, { status: 429 });
+    }
+
+    switch (apiError?.status) {
+      case 401:
+        return Response.json({ details: 'OpenAI rejected the API key. Check OPENAI_API_KEY.' }, { status: 401 });
+      case 403:
+      case 404:
+        return Response.json({ details: 'Check the API key permissions and the model configured in OPENAI_MODEL.' }, { status: apiError.status });
+      case 429:
+        return Response.json({ details: 'OpenAI usage limit reached. Check the API project quota or try again later.' }, { status: 429 });
+      default:
+        return Response.json({ details: 'Failed to get response from OpenAI.' }, { status: 502 });
+    }
   }
 }
